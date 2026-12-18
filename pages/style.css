@@ -1,0 +1,48 @@
+:root {
+  color-scheme: dark;
+  --bg: #17120f;
+  --panel: #221a15;
+  --line: #3b2e25;
+  --text: #f3e9df;
+  --muted: #b5a495;
+  --fire: #ff7a2f;
+  --ok: #7fd48a;
+  --err: #ff8a8a;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  line-height: 1.6;
+}
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+.note, .meta { color: var(--muted); font-size: 0.875rem; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; margin: 16px 0; }
+h1 { margin: 0 0 16px; text-align: center; letter-spacing: 0.15em; color: var(--fire); }
+h2 { margin: 0; font-size: 1.125rem; }
+.stats { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; align-items: center; margin: 0 0 12px; }
+.stats dt { color: var(--muted); }
+.stats dd { margin: 0; }
+input, select, button { font: inherit; color: inherit; }
+input, select { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; width: 100%; }
+button { background: var(--fire); color: #1a0f08; border: 0; border-radius: 4px; padding: 6px 16px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); font-weight: 400; }
+button:disabled { opacity: 0.5; cursor: wait; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--fire); outline-offset: 2px; }
+.register { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.register label { display: block; margin-bottom: 4px; }
+.row { display: flex; gap: 8px; }
+.status { min-height: 1.6em; margin: 8px 0 0; }
+.status.ok { color: var(--ok); }
+.status.err { color: var(--err); }
+.board-head { display: flex; justify-content: space-between; align-items: center; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9375rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 400; }
+td.num { font-variant-numeric: tabular-nums; text-align: right; }
+tr.mine td { color: var(--fire); }
+@media (max-width: 560px) {
+  th:nth-child(6), td:nth-child(6), th:nth-child(7), td:nth-child(7) { display: none; }
+}

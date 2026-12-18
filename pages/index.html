@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FireStart リーダーボード 試験ページ</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <p class="note">FireStartServer の試験ページです。ゲームオーバーの画面をまねて、記録の登録と読み取りを試します。</p>
+
+    <section class="gameover" aria-labelledby="go-title">
+      <h1 id="go-title">GAME OVER</h1>
+      <dl class="stats">
+        <dt><label for="cause">原因</label></dt>
+        <dd>
+          <select id="cause">
+            <option value="extinguished">火が消えた</option>
+            <option value="overheated">燃えすぎた</option>
+            <option value="gave_up">あきらめた</option>
+          </select>
+        </dd>
+        <dt><label for="phase">到達フェーズ</label></dt>
+        <dd><input id="phase" type="number" min="0" max="999" step="1" value="3"></dd>
+        <dt><label for="temperature">集めた温度</label></dt>
+        <dd><input id="temperature" type="number" min="0" step="1" value="1200"></dd>
+        <dt><label for="time">時間(秒)</label></dt>
+        <dd><input id="time" type="number" min="0" max="86400" step="1" value="185"></dd>
+      </dl>
+      <button type="button" id="randomize" class="secondary">ランダムに作る</button>
+
+      <form id="register" class="register">
+        <label for="name">名前(1〜16 文字)</label>
+        <div class="row">
+          <input id="name" maxlength="32" autocomplete="nickname" required>
+          <button type="submit" id="submit">登録する</button>
+        </div>
+        <p id="register-status" class="status" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section class="board" aria-labelledby="board-title">
+      <div class="board-head">
+        <h2 id="board-title">リーダーボード</h2>
+        <button type="button" id="reload" class="secondary">読み直す</button>
+      </div>
+      <p id="board-status" class="status" role="status" aria-live="polite"></p>
+      <table>
+        <thead>
+          <tr><th>順位</th><th>名前</th><th>フェーズ</th><th>温度</th><th>時間</th><th>原因</th><th>登録日時</th></tr>
+        </thead>
+        <tbody id="board-body"></tbody>
+      </table>
+    </section>
+
+    <p class="meta" id="meta"></p>
+  </main>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
