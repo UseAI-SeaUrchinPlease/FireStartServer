@@ -30,6 +30,16 @@
       </dl>
       <button type="button" id="randomize" class="secondary">ランダムに作る</button>
 
+      <div class="account">
+        <p id="account-status">ログインしていません。登録するときに Google でのログインを求めます。</p>
+        <div class="row">
+          <button type="button" id="login" class="secondary">Google でログイン</button>
+          <button type="button" id="logout" class="secondary" hidden>ログアウト</button>
+        </div>
+        <label class="check"><input type="checkbox" id="kiosk"> この端末にログインを残さない(会場の共有 PC 用。登録が済むとログアウトします)</label>
+        <p class="hint">送るのは、Google のアカウントを見分ける番号と、下で入れる名前・記録だけです。メールアドレスや本名は受け取りません。</p>
+      </div>
+
       <form id="register" class="register">
         <label for="name">名前(1〜16 文字)</label>
         <div class="row">

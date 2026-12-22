@@ -7,7 +7,13 @@ export default defineConfig(async () => {
     plugins: [
       cloudflareTest({
         wrangler: { configPath: "./wrangler.jsonc" },
-        miniflare: { bindings: { TEST_MIGRATIONS: migrations } },
+        miniflare: {
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            GOOGLE_CLIENT_SECRET: "test-client-secret",
+            AUTH_SECRET: "test-auth-secret-0123456789abcdef0123456789",
+          },
+        },
       }),
     ],
     test: { setupFiles: ["./test/apply-migrations.ts"] },

@@ -1,13 +1,20 @@
-// FireStart のリーダーボード(ステップ 1: ログインなし)
-//   POST /runs  ランを 1 件登録する
+// FireStart のリーダーボード
+//   POST /runs  ランを 1 件登録する(Google でログインして得た登録券が要る)
 //   GET  /runs  上位を返す(?season=1&env=main&limit=20)
-// 許可した Origin からのブラウザのリクエストだけを受ける。仕様は README.md の「ステップ 1」。
+//   /auth/*     Google でログイン(src/auth.ts)
+// 許可した Origin からのブラウザのリクエストだけを受ける。仕様は README.md の「ステップ 1」「ステップ 2」。
+
+import { finishLogin, logout, startLogin, userFromRequest } from "./auth";
 
 export interface Env {
   DB: D1Database;
   REGISTER_LIMITER?: RateLimit;
   ALLOWED_ORIGINS: string;
   ALLOW_LOCALHOST: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  AUTH_SECRET: string;
+  PUBLIC_URL?: string;
 }
 
 const ENVS = ["main", "dev", "local"] as const;
@@ -26,12 +33,23 @@ export const LIMITS = {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    // 小窓で開くページ。ページ遷移なので Origin ヘッダーは付かない
+    if (request.method === "GET" && url.pathname === "/auth/google") {
+      const from = url.searchParams.get("origin") ?? "";
+      if (!isAllowedOrigin(from, env)) return new Response("forbidden origin", { status: 403 });
+      return startLogin(request, env, from);
+    }
+    if (request.method === "GET" && url.pathname === "/auth/callback") {
+      return finishLogin(request, env);
+    }
+
     const origin = request.headers.get("Origin");
     if (!origin || !isAllowedOrigin(origin, env)) {
       return new Response("forbidden origin", { status: 403 });
     }
     const cors = corsHeaders(origin);
-    const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors });
@@ -43,6 +61,8 @@ export default {
         res = await postRun(request, env, origin);
       } else if (url.pathname === "/runs" && request.method === "GET") {
         res = await getRuns(url, env);
+      } else if (url.pathname === "/auth/logout" && request.method === "POST") {
+        res = await logout(request, env);
       } else {
         res = json({ error: "not_found" }, 404);
       }
@@ -77,7 +97,7 @@ function corsHeaders(origin: string): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -97,9 +117,11 @@ export interface RunInput {
 }
 
 async function postRun(request: Request, env: Env, origin: string): Promise<Response> {
+  const userId = await userFromRequest(request, env);
+  if (userId === null) return json({ error: "login_required" }, 401);
   if (env.REGISTER_LIMITER) {
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    const { success } = await env.REGISTER_LIMITER.limit({ key: ip });
+    // 同じアカウントから 1 分に 3 件まで
+    const { success } = await env.REGISTER_LIMITER.limit({ key: `user:${userId}` });
     if (!success) return json({ error: "rate_limited" }, 429);
   }
 
@@ -122,10 +144,10 @@ async function postRun(request: Request, env: Env, origin: string): Promise<Resp
 
   const createdAt = Date.now();
   const row = await env.DB.prepare(
-    `INSERT INTO runs (season, env, name, phase, temperature, time_ms, cause, version, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO runs (season, env, name, phase, temperature, time_ms, cause, version, created_at, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
   )
-    .bind(run.season, run.env, run.name, run.phase, run.temperature, run.time_ms, run.cause, run.version, createdAt)
+    .bind(run.season, run.env, run.name, run.phase, run.temperature, run.time_ms, run.cause, run.version, createdAt, userId)
     .first<{ id: number }>();
   const id = row!.id;
 

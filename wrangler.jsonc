@@ -7,7 +7,9 @@
   "vars": {
     // カンマ区切り。localhost / 127.0.0.1 は ALLOW_LOCALHOST で別に許可する
     "ALLOWED_ORIGINS": "https://naoto-anzai.github.io",
-    "ALLOW_LOCALHOST": "true"
+    "ALLOW_LOCALHOST": "true",
+    "GOOGLE_CLIENT_ID": "630702152668-8bkj0ou5ubb6ga1kv89iubv5np19499n.apps.googleusercontent.com"
+    // シークレット(wrangler secret put / .dev.vars): GOOGLE_CLIENT_SECRET, AUTH_SECRET
   },
   "d1_databases": [
     {
@@ -21,7 +23,7 @@
     {
       "name": "REGISTER_LIMITER",
       "namespace_id": "1001",
-      "simple": { "limit": 5, "period": 60 }
+      "simple": { "limit": 3, "period": 60 }
     }
   ]
 }

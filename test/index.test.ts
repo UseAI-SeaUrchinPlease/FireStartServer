@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { normalizeName, type Env } from "../src/index";
 
 const PAGES = "https://naoto-anzai.github.io";
@@ -15,8 +15,50 @@ function call(path: string, init: RequestInit & { origin?: string | null } = {},
 }
 
 beforeEach(async () => {
-  await (env as unknown as Env).DB.exec("DELETE FROM runs");
+  const db = (env as unknown as Env).DB;
+  await db.exec("DELETE FROM runs");
+  await db.exec("DELETE FROM sessions");
+  await db.exec("DELETE FROM users");
 });
+afterEach(() => vi.restoreAllMocks());
+
+const b64url = (o: unknown) => btoa(JSON.stringify(o)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const fakeIdToken = (claims: Record<string, unknown>) => `${b64url({ alg: "RS256" })}.${b64url(claims)}.sig`;
+
+// Google の同意画面を飛ばし、/auth/google → /auth/callback を通して登録券を得る
+async function loginFlow(opts: { sub?: string; claims?: Record<string, unknown>; stateOverride?: string; cookie?: string | null; origin?: string } = {}) {
+  const e = testEnv();
+  const start = await worker.fetch(new Request(`https://api.example/auth/google?origin=${encodeURIComponent(opts.origin ?? PAGES)}`), e);
+  const google = new URL(start.headers.get("Location")!);
+  const cookie = start.headers.get("Set-Cookie")!.split(";")[0];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    expect(String(input)).toBe("https://oauth2.googleapis.com/token");
+    return Response.json({
+      id_token: fakeIdToken({
+        iss: "https://accounts.google.com",
+        aud: e.GOOGLE_CLIENT_ID,
+        sub: opts.sub ?? "google-sub-1",
+        exp: Math.floor(Date.now() / 1000) + 600,
+        nonce: google.searchParams.get("nonce"),
+        ...opts.claims,
+      }),
+    });
+  });
+  const headers = new Headers();
+  const c = opts.cookie === undefined ? cookie : opts.cookie;
+  if (c) headers.set("Cookie", c);
+  const state = opts.stateOverride ?? google.searchParams.get("state");
+  const res = await worker.fetch(new Request(`https://api.example/auth/callback?code=abc&state=${state}`, { headers }), e);
+  const html = await res.text();
+  const token = /"token":"([^"]+)"/.exec(html)?.[1] ?? null;
+  return { start, google, res, html, token };
+}
+
+async function login(sub = "google-sub-1") {
+  const { token } = await loginFlow({ sub });
+  vi.restoreAllMocks();
+  return token!;
+}
 
 const run = (over: Record<string, unknown> = {}) => ({
   season: 1,
@@ -30,8 +72,18 @@ const run = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-const post = (body: unknown, origin?: string) =>
-  call("/runs", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" }, origin });
+let token = "";
+beforeEach(async () => {
+  token = await login();
+});
+
+const post = (body: unknown, origin?: string, t: string | null = token) =>
+  call("/runs", {
+    method: "POST",
+    body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+    origin,
+  });
 
 describe("Origin と CORS", () => {
   it("許可した Origin には CORS ヘッダーを返す", async () => {
@@ -117,7 +169,7 @@ describe("値の確かめ", () => {
   });
 
   it("JSON でない・大きすぎる本文は弾く", async () => {
-    const bad = await call("/runs", { method: "POST", body: "{" });
+    const bad = await call("/runs", { method: "POST", body: "{", headers: { Authorization: `Bearer ${token}` } });
     expect(bad.status).toBe(400);
     const big = await post(run({ pad: "x".repeat(3000) }));
     expect(big.status).toBe(413);
@@ -132,8 +184,76 @@ describe("値の確かめ", () => {
 describe("連続登録の制限", () => {
   it("制限にかかったら 429", async () => {
     const limited = testEnv({ REGISTER_LIMITER: { limit: async () => ({ success: false }) } as unknown as RateLimit });
-    const res = await call("/runs", { method: "POST", body: JSON.stringify(run()) }, limited);
+    const res = await call("/runs", { method: "POST", body: JSON.stringify(run()), headers: { Authorization: `Bearer ${token}` } }, limited);
     expect(res.status).toBe(429);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe(PAGES);
+  });
+});
+
+describe("Google でログイン", () => {
+  it("/auth/google は Google へ送り、openid だけを求め、毎回アカウントを選ばせる", async () => {
+    const { start, google } = await loginFlow();
+    expect(start.status).toBe(302);
+    expect(google.origin + google.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
+    expect(google.searchParams.get("scope")).toBe("openid");
+    expect(google.searchParams.get("prompt")).toBe("select_account");
+    expect(google.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(google.searchParams.get("redirect_uri")).toBe("https://api.example/auth/callback");
+    const setCookie = start.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("Path=/auth");
+  });
+
+  it("許可していない origin からはログインを始めない", async () => {
+    const res = await worker.fetch(new Request("https://api.example/auth/google?origin=https://evil.example"), testEnv());
+    expect(res.status).toBe(403);
+  });
+
+  it("戻り先のページは、開いたページの origin だけに登録券を送る", async () => {
+    const { res, html, token } = await loginFlow();
+    expect(res.status).toBe(200);
+    expect(token).toBeTruthy();
+    expect(html).toContain(`"origin":"${PAGES}"`);
+    expect(res.headers.get("Content-Security-Policy")).toContain("script-src 'nonce-");
+    expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+  });
+
+  it("同じ Google アカウントは同じユーザーになる", async () => {
+    await login("same");
+    await login("same");
+    await login("other");
+    const { results } = await (env as unknown as Env).DB.prepare("SELECT COUNT(*) AS n FROM users").all<{ n: number }>();
+    // beforeEach の google-sub-1 + same + other
+    expect(results[0].n).toBe(3);
+  });
+
+  it.each([
+    ["state が違う", { stateOverride: "wrong" }, "invalid_state"],
+    ["Cookie がない", { cookie: null }, "session_expired"],
+    ["Cookie を書き換えた", { cookie: "fs_auth=eyJ4IjoxfQ.AAAA" }, "session_expired"],
+    ["aud が違う", { claims: { aud: "someone-else" } }, "invalid_token"],
+    ["nonce が違う", { claims: { nonce: "x" } }, "invalid_token"],
+    ["iss が違う", { claims: { iss: "https://evil.example" } }, "invalid_token"],
+    ["期限切れ", { claims: { exp: 1 } }, "invalid_token"],
+  ])("%s なら登録券を出さない", async (_, opts, error) => {
+    const { res, html, token } = await loginFlow(opts as Parameters<typeof loginFlow>[0]);
+    expect(res.status).toBe(400);
+    expect(token).toBeNull();
+    expect(html).toContain(error);
+  });
+
+  it("登録券がない・違う・ログアウト済みなら登録できない", async () => {
+    expect((await post(run(), undefined, null)).status).toBe(401);
+    expect((await post(run(), undefined, "x".repeat(43))).status).toBe(401);
+    const res = await call("/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    expect(res.status).toBe(204);
+    expect((await post(run())).status).toBe(401);
+  });
+
+  it("登録した記録にユーザーが付く", async () => {
+    await post(run());
+    const row = await (env as unknown as Env).DB.prepare("SELECT user_id FROM runs").first<{ user_id: number | null }>();
+    expect(row?.user_id).not.toBeNull();
   });
 });

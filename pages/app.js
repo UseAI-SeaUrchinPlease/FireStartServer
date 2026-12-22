@@ -2,16 +2,102 @@
 (() => {
   const cfg = window.FIRESTART_CONFIG;
   const params = new URLSearchParams(location.search);
-  const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
-  const API = (params.get("api") || (isLocal ? cfg.LOCAL_API : cfg.DEPLOYED_API)).replace(/\/$/, "");
-  // localhost から送った記録は、サーバー側でも local に入る
+  const isLocalhost = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  // Tailscale で開発機のページを開いたとき(https://<機械>.ts.net:18000)は、同じ機械の 18787 番の Worker を使う
+  const isTailscale = location.hostname.endsWith(".ts.net");
+  const isLocal = isLocalhost || isTailscale;
+  const defaultApi = isLocalhost ? cfg.LOCAL_API : isTailscale ? `https://${location.hostname}:${cfg.TAILSCALE_API_PORT}` : cfg.DEPLOYED_API;
+  const API = (params.get("api") || defaultApi).replace(/\/$/, "");
+  // 開発機で試した記録は local に入れる(localhost からの記録は、サーバー側でも local に入る)
   const ENV = isLocal ? "local" : "main";
   const TIMEOUT_MS = 8000;
+  const API_ORIGIN = new URL(API).origin;
+  const TOKEN_KEY = "firestart_token";
+  const KIOSK_KEY = "firestart_kiosk";
 
   const $ = (id) => document.getElementById(id);
   const causeLabel = {};
   for (const o of $("cause").options) causeLabel[o.value] = o.textContent;
   let lastId = null;
+
+  // ---- ログイン ----
+  // 登録券は { token, expires_at }。共有 PC モードではメモリにだけ持つ
+  let session = null;
+  $("kiosk").checked = localStorage.getItem(KIOSK_KEY) === "1";
+  if (!$("kiosk").checked) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(TOKEN_KEY) || "null");
+      if (saved && saved.expires_at > Date.now()) session = saved;
+    } catch {}
+  }
+
+  function setSession(s) {
+    session = s;
+    if (s && !$("kiosk").checked) localStorage.setItem(TOKEN_KEY, JSON.stringify(s));
+    else localStorage.removeItem(TOKEN_KEY);
+    $("account-status").textContent = s
+      ? "Google でログインしています。"
+      : "ログインしていません。登録するときに Google でのログインを求めます。";
+    $("login").hidden = !!s;
+    $("logout").hidden = !s;
+  }
+  setSession(session);
+
+  $("kiosk").addEventListener("change", () => {
+    localStorage.setItem(KIOSK_KEY, $("kiosk").checked ? "1" : "0");
+    setSession(session);
+  });
+
+  // 小窓を開いて登録券を待つ。ブラウザに止められないよう、クリックの処理の中で同期的に呼ぶこと
+  function openLogin() {
+    const w = 480, h = 640;
+    const popup = window.open(
+      `${API}/auth/google?origin=${encodeURIComponent(location.origin)}`,
+      "firestart-login",
+      `popup,width=${w},height=${h},left=${Math.max(0, (screen.width - w) / 2)},top=${Math.max(0, (screen.height - h) / 2)}`,
+    );
+    if (!popup) return Promise.reject(new Error("ログインの窓を開けませんでした。ポップアップを許可してください。"));
+    return new Promise((resolve, reject) => {
+      const done = (fn, v) => {
+        window.removeEventListener("message", onMessage);
+        clearInterval(timer);
+        fn(v);
+      };
+      const onMessage = (ev) => {
+        if (ev.origin !== API_ORIGIN || !ev.data || ev.data.type !== "firestart-auth") return;
+        if (ev.data.error) done(reject, new Error(ev.data.error === "cancelled" ? "ログインを取りやめました。" : `ログインできませんでした(${ev.data.error})。`));
+        else done(resolve, { token: ev.data.token, expires_at: ev.data.expires_at });
+      };
+      window.addEventListener("message", onMessage);
+      // 返事がないまま窓が閉じたら、取りやめと見なす(閉じる直前に届いた返事を拾えるよう少し待つ)
+      const timer = setInterval(() => {
+        if (!popup.closed) return;
+        clearInterval(timer);
+        setTimeout(() => done(reject, new Error("ログインの窓が閉じられました。")), 500);
+      }, 500);
+    });
+  }
+
+  async function logout() {
+    const s = session;
+    setSession(null);
+    if (s) await request("/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${s.token}` } });
+  }
+
+  $("login").addEventListener("click", async () => {
+    const status = $("register-status");
+    setStatus(status, "ログインの窓で Google のアカウントを選んでください…");
+    try {
+      setSession(await openLogin());
+      setStatus(status, "ログインしました。", "ok");
+    } catch (e) {
+      setStatus(status, e.message, "err");
+    }
+  });
+  $("logout").addEventListener("click", async () => {
+    await logout();
+    setStatus($("register-status"), "ログアウトしました。");
+  });
 
   $("meta").textContent = `API: ${API} / シーズン ${cfg.SEASON} / ${ENV}`;
 
@@ -36,6 +122,7 @@
 
   function errorText(r) {
     if (r.status === 0) return r.timeout ? "サーバーから返事がありません。時間をおいて試してください。" : "サーバーにつながりません。通信を確かめてください。";
+    if (r.status === 401) return "ログインし直してください。";
     if (r.status === 429) return "続けて登録しすぎです。1 分ほど待ってから試してください。";
     if (r.status === 400 && r.body.fields) return "入力を確かめてください: " + r.body.fields.join(", ");
     if (r.status === 403) return "このページからは使えません(Origin が許可されていません)。";
@@ -98,6 +185,8 @@
   $("register").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const status = $("register-status");
+    // ログインがまだなら、ここで(await の前に)小窓を開く
+    const loginPromise = session ? null : openLogin();
     const run = {
       season: cfg.SEASON,
       env: ENV,
@@ -109,19 +198,35 @@
       version: "test-page",
     };
     $("submit").disabled = true;
+    try {
+      if (loginPromise) {
+        setStatus(status, "ログインの窓で Google のアカウントを選んでください…");
+        setSession(await loginPromise);
+      }
+    } catch (e) {
+      $("submit").disabled = false;
+      setStatus(status, "登録できませんでした。" + e.message, "err");
+      return;
+    }
     setStatus(status, "送信中…");
     const r = await request("/runs", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
       body: JSON.stringify(run),
     });
     $("submit").disabled = false;
     if (!r.ok) {
+      if (r.status === 401) setSession(null);
       setStatus(status, "登録できませんでした。" + errorText(r), "err");
       return;
     }
     lastId = r.body.id;
-    setStatus(status, `登録しました。${r.body.rank} 位です。`, "ok");
+    let msg = `登録しました。${r.body.rank} 位です。`;
+    if ($("kiosk").checked) {
+      await logout();
+      msg += "この端末からはログアウトしました。";
+    }
+    setStatus(status, msg, "ok");
     loadBoard();
   });
 

@@ -46,3 +46,8 @@ tr.mine td { color: var(--fire); }
 @media (max-width: 560px) {
   th:nth-child(6), td:nth-child(6), th:nth-child(7), td:nth-child(7) { display: none; }
 }
+.account { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.account p { margin: 0 0 8px; }
+.check { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; font-size: 0.9375rem; }
+.check input { width: auto; margin-top: 0.3em; }
+.hint { color: var(--muted); font-size: 0.8125rem; margin-top: 8px !important; }

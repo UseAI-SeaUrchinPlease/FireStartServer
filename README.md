@@ -43,10 +43,41 @@ FireStartBeta の #154（リーダーボード）の話し合いを、このリ�
   - これが効くのはブラウザ経由だけ。`curl` などで Origin を偽れば通るので、ずる対策にはならない。よそのサイトに組み込まれるのを防ぐためのもの
   - `naoto-anzai.github.io` は naoto-anzai のどのリポジトリの Pages でも同じ Origin になる。リポジトリ単位では絞れない
 - **値の確かめ**: 型と範囲を確かめる。名前は 1〜16 文字で、改行と制御文字は入れられない
-- **連続登録の制限**: 同じ IP から 1 分に 5 件まで（Cloudflare の Rate Limiting binding）
+- **連続登録の制限**: 1 分に 3 件まで（Cloudflare の Rate Limiting binding。データセンターごとに数えるので、おおまか）。ステップ 2 でログインを入れたので、IP ではなくアカウントごとに数える
 - 管理用 API はまだ作らない。記録を消すときは `wrangler d1 execute` で直接消す
 
-### 動かし方
+## ステップ 2: Google でログイン（2026-12-19 合意）
+
+まずは普通の Google OAuth（PC で小窓を開いてログイン）。会場の共有 PC 向けに、QR を出してスマホでログインする形は次のステップで足す（PC が Worker に問い合わせて登録券を受け取るポーリング方式）。
+
+### 流れ
+
+1. ページが小窓で Worker の `/auth/google?origin=…` を開く。`origin` は Origin の許可リストにあるものだけ受け付ける
+2. Worker は state・PKCE・nonce を作り、署名付きの短命 Cookie（`Path=/auth`・HttpOnly・SameSite=Lax・10 分）に入れて Google へ送る。`scope=openid`、`prompt=select_account`（毎回アカウントを選ばせる）
+3. `/auth/callback` で state を照合し、code を交換する。id_token の `iss`・`aud`・`exp`・`nonce` を確かめ、`sub` を取り出す（Google から TLS で直接受け取るので署名の確認は省く）
+4. Worker は登録券（ランダム 32 バイト）を作り、D1 には SHA-256 のハッシュだけを置く。有効期限は 30 日
+5. 小窓は `postMessage` で、開いたページの origin だけに登録券を送って閉じる
+6. ページは `Authorization: Bearer …` を付けて `POST /runs` を送る。登録券がないと 401。`POST /auth/logout` で登録券を無効にする
+
+### 残すもの
+
+- `users`: Google の `sub` だけ。メールアドレスや本名は受け取らない
+- `sessions`: 登録券のハッシュ・ユーザー・期限
+- `runs.user_id`: 誰の記録か。ステップ 1 の記録は NULL
+- ランキングはまだ全部の記録を並べる（アカウントごとの最高記録だけにするかは、まだ決めていない）
+
+### 試験ページ
+
+- 「Google でログイン」と「ログアウト」を置く。ログインしていないときに登録を押すと、その場で小窓を開く
+- 「この端末にログインを残さない」: 登録券をメモリにだけ持ち、登録が済んだらログアウトする（会場の共有 PC 用）。Google 側のログインはブラウザに残るので、`prompt=select_account` と合わせても、別の人が前の人のアカウントを選べてしまう。会場では QR 方式に移る
+
+### 設定
+
+- Google Cloud: OAuth クライアント（ウェブ アプリケーション）。リダイレクト URI は `https://firestart-server.naotoanzai50.workers.dev/auth/callback` と `http://localhost:8787/auth/callback`。同意画面はテストモードなので、テストユーザーに入れた人しかログインできない。会場で使う前に本番に公開する
+- `wrangler.jsonc` の `GOOGLE_CLIENT_ID`（秘密ではない）
+- シークレット（`wrangler secret put`、ローカルは `.dev.vars`）: `GOOGLE_CLIENT_SECRET`、`AUTH_SECRET`（Cookie の署名用。32 文字以上のランダムな値）
+
+## 動かし方
 
 ```sh
 npm install
@@ -58,7 +89,24 @@ npm test                   # Worker のテスト
 
 試験ページは `?api=https://…` を付けると、その Worker につなぐ。
 
-### 公開の手順（まだやっていない）
+### Tailscale で別の端末から試す
+
+開発機（Windows + WSL）の Tailscale で、tailnet の中だけに出す。
+
+```sh
+TS=https://desktop-8mkqfdd.tail4f4fea.ts.net
+npx wrangler dev --port 8787 --var "ALLOWED_ORIGINS:https://naoto-anzai.github.io,$TS:18000" --var "PUBLIC_URL:$TS:18787"
+npm run pages
+# Windows 側で
+tailscale serve --bg --https=18000 http://127.0.0.1:8000
+tailscale serve --bg --https=18787 http://127.0.0.1:8787
+```
+
+- ページは `$TS:18000`。`*.ts.net` から開くと、同じ機械の 18787 番の Worker を使い、記録は env=local に入る
+- Google の OAuth クライアントのリダイレクト URI に `$TS:18787/auth/callback` を足しておく
+- 止めるときは `tailscale serve --https=18000 off` と `tailscale serve --https=18787 off`
+
+## 公開の手順（2026-12-19 に実施。Worker は https://firestart-server.naotoanzai50.workers.dev）
 
 1. `npx wrangler d1 create firestart` で D1 を作り、出てきた `database_id` を `wrangler.jsonc` に書く
 2. `npx wrangler d1 migrations apply firestart --remote`
