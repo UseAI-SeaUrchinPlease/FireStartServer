@@ -139,11 +139,11 @@ describe("登録と読み取り", () => {
     expect(loc.runs.map((r) => r.name)).toEqual(["L"]);
   });
 
-  it("limit で件数を絞る", async () => {
-    for (let i = 0; i < 3; i++) await post(run({ phase: i }));
+  it("limit で件数を絞る。最大 10 件", async () => {
+    for (let i = 0; i < 3; i++) await post(run({ name: `n${i}`, phase: i }));
     const body = (await (await call("/runs?env=main&limit=2")).json()) as { runs: unknown[] };
     expect(body.runs).toHaveLength(2);
-    expect((await call("/runs?limit=101")).status).toBe(400);
+    expect((await call("/runs?limit=11")).status).toBe(400);
   });
 });
 
@@ -255,5 +255,108 @@ describe("Google でログイン", () => {
     await post(run());
     const row = await (env as unknown as Env).DB.prepare("SELECT user_id FROM runs").first<{ user_id: number | null }>();
     expect(row?.user_id).not.toBeNull();
+  });
+});
+
+describe("ログインなし(REQUIRE_LOGIN が false)", () => {
+  const noLogin = () => testEnv({ REQUIRE_LOGIN: "false" });
+
+  it("登録券なしで登録でき、記録にユーザーは付かない", async () => {
+    const res = await call("/runs", { method: "POST", body: JSON.stringify(run()) }, noLogin());
+    expect(res.status).toBe(201);
+    const row = await (env as unknown as Env).DB.prepare("SELECT user_id FROM runs").first<{ user_id: number | null }>();
+    expect(row?.user_id).toBeNull();
+  });
+
+  it("/auth/* は 404", async () => {
+    for (const path of ["/auth/google?origin=https://naoto-anzai.github.io", "/auth/callback", "/auth/logout"]) {
+      const res = await worker.fetch(new Request(`https://api.example${path}`, { headers: { Origin: PAGES } }), noLogin());
+      expect(res.status).toBe(404);
+    }
+  });
+
+  it("IP ごとに数える", async () => {
+    const keys: string[] = [];
+    const limiter = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: true }) } as unknown as RateLimit;
+    await call("/runs", { method: "POST", body: JSON.stringify(run()), headers: { "CF-Connecting-IP": "203.0.113.5" } }, testEnv({ REQUIRE_LOGIN: "false", REGISTER_LIMITER: limiter }));
+    expect(keys).toEqual(["ip:203.0.113.5"]);
+  });
+});
+
+describe("本番の設定(wrangler.jsonc)", () => {
+  it("FireStartBeta の Pages だけを許可し、localhost とほかの Pages は弾く", async () => {
+    const prod = testEnv({ ALLOWED_ORIGINS: "https://useai-seaurchinplease.github.io", ALLOW_LOCALHOST: "false", REQUIRE_LOGIN: "false" });
+    expect((await call("/runs", { origin: "https://useai-seaurchinplease.github.io" }, prod)).status).toBe(200);
+    for (const origin of ["https://naoto-anzai.github.io", "http://localhost:8000", "https://evil.example"]) {
+      expect((await call("/runs", { origin }, prod)).status).toBe(403);
+    }
+  });
+});
+
+describe("同じ名前は最高の 1 件だけ", () => {
+  const names = async () =>
+    ((await (await call("/runs?env=main")).json()) as { runs: { name: string; phase: number; temperature: number }[] }).runs;
+
+  it("良い記録なら置き換わり、同じか悪い記録は 409", async () => {
+    expect((await post(run({ phase: 3, temperature: 100 }))).status).toBe(201);
+    expect((await post(run({ phase: 3, temperature: 100 }))).status).toBe(409);
+    const worse = await post(run({ phase: 2, temperature: 9999 }));
+    expect(worse.status).toBe(409);
+    expect(await worse.json()).toMatchObject({ error: "not_personal_best" });
+    expect((await post(run({ phase: 3, temperature: 101 }))).status).toBe(201);
+    expect(await names()).toEqual([expect.objectContaining({ name: "たろう", phase: 3, temperature: 101 })]);
+  });
+
+  it("前後の空白は除いて同じ名前と見なす。大文字と小文字は別", async () => {
+    await post(run({ name: "Taro", phase: 1 }));
+    expect((await post(run({ name: "  Taro ", phase: 1 }))).status).toBe(409);
+    expect((await post(run({ name: "taro", phase: 1 }))).status).toBe(201);
+  });
+
+  it("シーズンと env が違えば別に数える", async () => {
+    await post(run({ phase: 5 }));
+    expect((await post(run({ phase: 1, season: 2 }))).status).toBe(201);
+    expect((await post(run({ phase: 1, env: "dev" }))).status).toBe(201);
+  });
+});
+
+describe("10 位以内だけ", () => {
+  const fill = async () => {
+    for (let i = 0; i < 10; i++) await post(run({ name: `p${i}`, phase: 5, temperature: 100 + i * 10 }));
+  };
+  const board = async () =>
+    ((await (await call("/runs?env=main")).json()) as { runs: { name: string; rank: number }[] }).runs;
+
+  it("10 位に届かない記録は 409 で、残らない", async () => {
+    await fill();
+    const res = await post(run({ name: "low", phase: 5, temperature: 50 }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "not_top10" });
+    expect((await board()).map((r) => r.name)).not.toContain("low");
+  });
+
+  it("10 位と同点は入らない(先に登録した方が上)", async () => {
+    await fill();
+    // 10 位は p0(温度 100)
+    expect((await post(run({ name: "tie", phase: 5, temperature: 100 }))).status).toBe(409);
+  });
+
+  it("入った記録が 10 位を押し出し、一覧はいつも 10 件", async () => {
+    await fill();
+    const res = await post(run({ name: "top", phase: 6, temperature: 0 }));
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ rank: 1 });
+    const b = await board();
+    expect(b).toHaveLength(10);
+    expect(b[0].name).toBe("top");
+    expect(b.map((r) => r.name)).not.toContain("p0");
+    const { results } = await (env as unknown as Env).DB.prepare("SELECT COUNT(*) AS n FROM runs").all<{ n: number }>();
+    expect(results[0].n).toBe(10);
+  });
+
+  it("板にいる人が自分の記録を更新するときは、自分を数えない", async () => {
+    await fill();
+    // p0 が 10 位。自分を除けば 9 件しか上にいないので、少しでも良くなれば入る
+    expect((await post(run({ name: "p0", phase: 5, temperature: 105 }))).status).toBe(201);
   });
 });

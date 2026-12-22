@@ -123,6 +123,8 @@
   function errorText(r) {
     if (r.status === 0) return r.timeout ? "サーバーから返事がありません。時間をおいて試してください。" : "サーバーにつながりません。通信を確かめてください。";
     if (r.status === 401) return "ログインし直してください。";
+    if (r.status === 409 && r.body.error === "not_top10") return "10 位以内に入りませんでした。";
+    if (r.status === 409 && r.body.error === "not_personal_best") return "同じ名前で、これより良い記録がもう載っています。";
     if (r.status === 429) return "続けて登録しすぎです。1 分ほど待ってから試してください。";
     if (r.status === 400 && r.body.fields) return "入力を確かめてください: " + r.body.fields.join(", ");
     if (r.status === 403) return "このページからは使えません(Origin が許可されていません)。";
@@ -149,7 +151,7 @@
     const status = $("board-status");
     $("reload").disabled = true;
     setStatus(status, "読み込み中…");
-    const r = await request(`/runs?season=${cfg.SEASON}&env=${ENV}&limit=20`);
+    const r = await request(`/runs?season=${cfg.SEASON}&env=${ENV}&limit=10`);
     $("reload").disabled = false;
     if (!r.ok) {
       setStatus(status, "リーダーボードを読めませんでした。" + errorText(r), "err");

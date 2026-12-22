@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --var ALLOW_LOCALHOST:true",
     "pages": "node scripts/serve-pages.mjs",
     "db:migrate:local": "wrangler d1 migrations apply firestart --local",
     "test": "vitest run",

@@ -1,7 +1,8 @@
 // FireStart のリーダーボード
-//   POST /runs  ランを 1 件登録する(Google でログインして得た登録券が要る)
-//   GET  /runs  上位を返す(?season=1&env=main&limit=20)
-//   /auth/*     Google でログイン(src/auth.ts)
+//   POST /runs  ランを 1 件登録する(REQUIRE_LOGIN が "true" なら、Google でログインして得た登録券が要る)
+//               10 位以内に入らない記録と、同じ名前でそれより良い記録があるものは 409
+//   GET  /runs  上位 10 件を返す(?season=1&env=main&limit=10)
+//   /auth/*     Google でログイン(src/auth.ts)。REQUIRE_LOGIN が "true" のときだけ
 // 許可した Origin からのブラウザのリクエストだけを受ける。仕様は README.md の「ステップ 1」「ステップ 2」。
 
 import { finishLogin, logout, startLogin, userFromRequest } from "./auth";
@@ -11,6 +12,7 @@ export interface Env {
   REGISTER_LIMITER?: RateLimit;
   ALLOWED_ORIGINS: string;
   ALLOW_LOCALHOST: string;
+  REQUIRE_LOGIN: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   AUTH_SECRET: string;
@@ -27,14 +29,20 @@ export const LIMITS = {
   timeMsMax: 24 * 60 * 60 * 1000,
   seasonMax: 9999,
   bodyMaxBytes: 2048,
-  listDefault: 20,
-  listMax: 100,
+  // 残すのも返すのも上位 10 件まで
+  boardSize: 10,
+  listDefault: 10,
+  listMax: 10,
 };
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const loginEnabled = env.REQUIRE_LOGIN === "true";
 
+    if (url.pathname.startsWith("/auth/") && !loginEnabled) {
+      return new Response("not found", { status: 404 });
+    }
     // 小窓で開くページ。ページ遷移なので Origin ヘッダーは付かない
     if (request.method === "GET" && url.pathname === "/auth/google") {
       const from = url.searchParams.get("origin") ?? "";
@@ -117,11 +125,15 @@ export interface RunInput {
 }
 
 async function postRun(request: Request, env: Env, origin: string): Promise<Response> {
-  const userId = await userFromRequest(request, env);
-  if (userId === null) return json({ error: "login_required" }, 401);
+  let userId: number | null = null;
+  if (env.REQUIRE_LOGIN === "true") {
+    userId = await userFromRequest(request, env);
+    if (userId === null) return json({ error: "login_required" }, 401);
+  }
   if (env.REGISTER_LIMITER) {
-    // 同じアカウントから 1 分に 3 件まで
-    const { success } = await env.REGISTER_LIMITER.limit({ key: `user:${userId}` });
+    // 1 分に 3 件まで。ログインありならアカウントごと、なしなら IP ごとに数える
+    const key = userId !== null ? `user:${userId}` : `ip:${request.headers.get("CF-Connecting-IP") ?? "unknown"}`;
+    const { success } = await env.REGISTER_LIMITER.limit({ key });
     if (!success) return json({ error: "rate_limited" }, 429);
   }
 
@@ -142,14 +154,41 @@ async function postRun(request: Request, env: Env, origin: string): Promise<Resp
   // localhost から送られた記録は、本番の板に混ぜない
   if (isLocalhost(origin)) run.env = "local";
 
+  // 10 位以内に入るか。同じ名前の記録は置き換わるので数えない。同点なら先に登録した方が上なので、同点も上に数える
+  const above = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM runs
+     WHERE season = ? AND env = ? AND name <> ?
+       AND (phase > ? OR (phase = ? AND temperature >= ?))`,
+  )
+    .bind(run.season, run.env, run.name, run.phase, run.phase, run.temperature)
+    .first<{ n: number }>();
+  if (above!.n >= LIMITS.boardSize) return json({ error: "not_top10" }, 409);
+
+  // 同じ名前の記録があれば、今回の方が良いときだけ置き換える(到達フェーズ → 温度)
   const createdAt = Date.now();
   const row = await env.DB.prepare(
     `INSERT INTO runs (season, env, name, phase, temperature, time_ms, cause, version, created_at, user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (season, env, name) DO UPDATE SET
+       phase = excluded.phase, temperature = excluded.temperature, time_ms = excluded.time_ms,
+       cause = excluded.cause, version = excluded.version, created_at = excluded.created_at, user_id = excluded.user_id
+     WHERE excluded.phase > runs.phase OR (excluded.phase = runs.phase AND excluded.temperature > runs.temperature)
+     RETURNING id`,
   )
     .bind(run.season, run.env, run.name, run.phase, run.temperature, run.time_ms, run.cause, run.version, createdAt, userId)
     .first<{ id: number }>();
-  const id = row!.id;
+  if (!row) return json({ error: "not_personal_best" }, 409);
+  const id = row.id;
+
+  // 10 位より下に押し出された記録を消す
+  await env.DB.prepare(
+    `DELETE FROM runs WHERE id IN (
+       SELECT id FROM runs WHERE season = ? AND env = ?
+       ORDER BY phase DESC, temperature DESC, created_at ASC, id ASC
+       LIMIT -1 OFFSET ?)`,
+  )
+    .bind(run.season, run.env, LIMITS.boardSize)
+    .run();
 
   // 登録したランの順位(自分より上にある件数 + 1)
   const rank = await env.DB.prepare(

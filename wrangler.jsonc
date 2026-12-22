@@ -5,9 +5,12 @@
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
   "vars": {
-    // カンマ区切り。localhost / 127.0.0.1 は ALLOW_LOCALHOST で別に許可する
-    "ALLOWED_ORIGINS": "https://naoto-anzai.github.io",
-    "ALLOW_LOCALHOST": "true",
+    // カンマ区切り。本番は FireStartBeta の GitHub Pages だけ。
+    // localhost / 127.0.0.1 は ALLOW_LOCALHOST で別に許可する(npm run dev では true にする)
+    "ALLOWED_ORIGINS": "https://useai-seaurchinplease.github.io",
+    "ALLOW_LOCALHOST": "false",
+    // "true" で登録に Google のログインを求める。"false" ならログインなしで、/auth/* は 404
+    "REQUIRE_LOGIN": "false",
     "GOOGLE_CLIENT_ID": "630702152668-8bkj0ou5ubb6ga1kv89iubv5np19499n.apps.googleusercontent.com"
     // シークレット(wrangler secret put / .dev.vars): GOOGLE_CLIENT_SECRET, AUTH_SECRET
   },

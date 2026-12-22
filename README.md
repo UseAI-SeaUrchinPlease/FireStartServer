@@ -16,6 +16,7 @@ FireStartBeta の #154（リーダーボード）の話し合いを、このリ�
 ### 決めたこと
 
 - サーバーはこのリポジトリに置き、naoto-anzai の Cloudflare アカウントで Workers と D1 を使って動かす
+- 本流のリポジトリは `UseAI-SeaUrchinPlease/FireStartServer`（2026-12-22）。最初に作った `naoto-anzai/FireStartServer` は、ステップ 1 の試験ページ（`https://naoto-anzai.github.io/FireStartServer/`）を出すのに使っている
 
 - 小窓のログイン画面（入口・戻り先）は、Worker が返す HTML としてこのリポジトリに置く（OAuth を入れるステップで作る）
 - まずはログインなしの最小の形（ステップ 1）を作り、GitHub Pages の試験ページから試す。OAuth はその後のステップに回す
@@ -34,8 +35,16 @@ FireStartBeta の #154（リーダーボード）の話し合いを、このリ�
 ### Worker と D1（`src/`・`migrations/`）
 
 - `POST /runs`: ランを 1 件登録する
-- `GET /runs?season=…&env=…`: 上位を返す。到達フェーズで並べ、同じなら温度、それも同じなら先に登録した方を上にする
-- D1 のテーブルは `runs` だけ。ログインがないので、送られたランをすべて並べる
+- `GET /runs?season=…&env=…`: 上位 10 件を返す。到達フェーズで並べ、同じなら温度、それも同じなら先に登録した方を上にする
+- D1 のテーブルは `runs` だけ
+
+### 10 位以内・同じ名前は最高の 1 件だけ（2026-12-22 合意）
+
+- 残すのは、シーズン・環境（main / dev / local）ごとに上位 10 件だけ。10 位以内に入らない記録は 409（`not_top10`）。10 位と同点は入らない
+- 同じシーズン・環境で同じ名前の記録は 1 件だけ。前より良ければ置き換え、同じか悪ければ 409（`not_personal_best`）。良さは順位と同じく、到達フェーズ → 温度で比べる
+- 名前は前後の空白を除いて、完全に一致するときだけ同じと見なす（大文字と小文字は別）
+- 入った記録に押し出された 11 位以下は消す
+- ゲームは、ゲームオーバーで上位 10 件を読み、10 位以内に入るときだけ名前を入れる画面を出す（FireStartBeta 側で作る）
 
 ### 守り方（ステップ 1）
 
@@ -46,7 +55,14 @@ FireStartBeta の #154（リーダーボード）の話し合いを、このリ�
 - **連続登録の制限**: 1 分に 3 件まで（Cloudflare の Rate Limiting binding。データセンターごとに数えるので、おおまか）。ステップ 2 でログインを入れたので、IP ではなくアカウントごとに数える
 - 管理用 API はまだ作らない。記録を消すときは `wrangler d1 execute` で直接消す
 
-## ステップ 2: Google でログイン（2026-12-19 合意）
+## 本番の今の設定（2026-12-22）
+
+- 許可する Origin は FireStartBeta の GitHub Pages（`https://useai-seaurchinplease.github.io`）だけ。localhost と naoto-anzai.github.io の試験ページからは使えない
+- ログインはいったん切っている（`REQUIRE_LOGIN` が `"false"`。`/auth/*` は 404）。連続登録の制限は IP ごとに 1 分 3 件
+- `useai-seaurchinplease.github.io` は、UseAI-SeaUrchinPlease のどのリポジトリの Pages でも同じ Origin になる
+- ローカルの `npm run dev` は localhost を許可して起動する
+
+## ステップ 2: Google でログイン（2026-12-19 合意。今は切っている）
 
 まずは普通の Google OAuth（PC で小窓を開いてログイン）。会場の共有 PC 向けに、QR を出してスマホでログインする形は次のステップで足す（PC が Worker に問い合わせて登録券を受け取るポーリング方式）。
 
