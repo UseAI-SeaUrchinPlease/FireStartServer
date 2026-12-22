@@ -14,6 +14,7 @@ export default defineConfig(async () => {
             ALLOWED_ORIGINS: "https://naoto-anzai.github.io",
             ALLOW_LOCALHOST: "true",
             REQUIRE_LOGIN: "true",
+            ADMIN_TOKEN: "test-admin-token-0123456789abcdef0123456789abcdef",
             GOOGLE_CLIENT_SECRET: "test-client-secret",
             AUTH_SECRET: "test-auth-secret-0123456789abcdef0123456789",
           },

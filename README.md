@@ -93,6 +93,29 @@ FireStartBeta の #154（リーダーボード）の話し合いを、このリ�
 - `wrangler.jsonc` の `GOOGLE_CLIENT_ID`（秘密ではない）
 - シークレット（`wrangler secret put`、ローカルは `.dev.vars`）: `GOOGLE_CLIENT_SECRET`、`AUTH_SECRET`（Cookie の署名用。32 文字以上のランダムな値）
 
+## 管理者画面（2026-12-22 合意）
+
+記録を見て、消すための画面。Worker が `/admin` で HTML を 1 枚返す。
+
+### 守り方
+
+- 合言葉 `ADMIN_TOKEN`（`wrangler secret`。32 文字以上のランダムな値。`openssl rand -hex 32` で作る）を画面で入れ、管理用 API には `Authorization: Bearer …` で送る。合言葉はタブを閉じるまで sessionStorage にだけ持つ
+- 比べるときは、両方の SHA-256 を時間差の出ない方法（`crypto.subtle.timingSafeEqual`）で比べる
+- 管理用 API は、合言葉が合っているかに関係なく、同じ IP から 1 分に 20 回まで（`ADMIN_LIMITER`）。Cloudflare の回数制限は止まっているかを先に確かめられないので、間違えたときだけ数える形にはしない
+- `ADMIN_TOKEN` が置かれていなければ、`/admin` と管理用 API は 404
+- ゲーム用の Origin の許可リストとは別に扱う。管理用 API は CORS ヘッダーを返さず、Origin が付いていて Worker 自身の Origin と違えば 403
+- 画面は `frame-ancestors 'none'` でよそのページに埋め込ませない。名前などの記録は `textContent` で出し、HTML として扱わない
+
+### できること
+
+| 操作 | API |
+|---|---|
+| シーズンと環境を選んで一覧を見る（順位・名前・フェーズ・温度・時間・原因・版・登録日時） | `GET /admin/api/runs?season=1&env=main` |
+| 1 件ずつ消す（確認あり） | `DELETE /admin/api/runs/<id>` |
+| 選んだシーズン・環境の記録をまとめて消す（環境名を打ち込ませる） | `POST /admin/api/clear`（`{"season":1,"env":"main","confirm":"main"}`） |
+
+名前の書き換えは、まだ入れない。
+
 ## 動かし方
 
 ```sh

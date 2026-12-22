@@ -3,8 +3,10 @@
 //               10 位以内に入らない記録と、同じ名前でそれより良い記録があるものは 409
 //   GET  /runs  上位 10 件を返す(?season=1&env=main&limit=10)
 //   /auth/*     Google でログイン(src/auth.ts)。REQUIRE_LOGIN が "true" のときだけ
+//   /admin      管理者画面と管理用 API(src/admin.ts)。ADMIN_TOKEN が置かれているときだけ
 // 許可した Origin からのブラウザのリクエストだけを受ける。仕様は README.md の「ステップ 1」「ステップ 2」。
 
+import { handleAdmin } from "./admin";
 import { finishLogin, logout, startLogin, userFromRequest } from "./auth";
 
 export interface Env {
@@ -17,6 +19,8 @@ export interface Env {
   GOOGLE_CLIENT_SECRET: string;
   AUTH_SECRET: string;
   PUBLIC_URL?: string;
+  ADMIN_TOKEN?: string;
+  ADMIN_LIMITER?: RateLimit;
 }
 
 const ENVS = ["main", "dev", "local"] as const;
@@ -39,6 +43,16 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const loginEnabled = env.REQUIRE_LOGIN === "true";
+
+    // 管理者画面。ゲーム用の Origin の許可リストとは別に扱う
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+      try {
+        return await handleAdmin(request, env, url);
+      } catch (e) {
+        console.error(e);
+        return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
+      }
+    }
 
     if (url.pathname.startsWith("/auth/") && !loginEnabled) {
       return new Response("not found", { status: 404 });
