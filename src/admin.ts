@@ -66,13 +66,18 @@ async function listRuns(url: URL, env: Env): Promise<Response> {
   const board = parseBoard(url.searchParams.get("season") ?? "1", url.searchParams.get("env") ?? "main");
   if (!board) return json({ error: "invalid" }, 400);
   const { results } = await env.DB.prepare(
-    `SELECT id, name, phase, temperature, time_ms, cause, version, created_at, user_id FROM runs
+    `SELECT id, mode, name, phase, temperature, time_ms, cause, version, created_at, user_id,
+       ROW_NUMBER() OVER (PARTITION BY mode ORDER BY
+         CASE WHEN mode = 'endless' THEN phase END DESC,
+         CASE WHEN mode = 'endless' THEN temperature END DESC,
+         CASE WHEN mode = 'time_attack' THEN time_ms END ASC,
+         created_at ASC, id ASC) AS rank FROM runs
      WHERE season = ? AND env = ?
-     ORDER BY phase DESC, temperature DESC, created_at ASC, id ASC`,
+     ORDER BY mode ASC, rank ASC`,
   )
     .bind(board.season, board.env)
     .all();
-  return json({ ...board, runs: results.map((r, i) => ({ rank: i + 1, ...r })) });
+  return json({ ...board, runs: results });
 }
 
 async function deleteRun(id: number, env: Env): Promise<Response> {
@@ -177,14 +182,14 @@ td.num { text-align:right; font-variant-numeric:tabular-nums; }
     </div>
     <p id="list-status" class="status" role="status" aria-live="polite"></p>
     <table>
-      <thead><tr><th>順位</th><th>名前</th><th>フェーズ</th><th>温度</th><th>時間</th><th>原因</th><th>版</th><th>登録日時</th><th></th></tr></thead>
+      <thead><tr><th>順位</th><th>モード</th><th>名前</th><th>フェーズ</th><th>温度</th><th>時間</th><th>原因</th><th>版</th><th>登録日時</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
 
   <section aria-labelledby="h-clear">
     <h2 id="h-clear">まとめて消す</h2>
-    <p>上で選んだシーズン・環境の記録を、すべて消します。元に戻せません。確かめのため、環境名を打ち込んでください。</p>
+    <p>上で選んだシーズン・環境の全モードの記録を、すべて消します。元に戻せません。確かめのため、環境名を打ち込んでください。</p>
     <div class="row">
       <label><span id="clear-label">環境名</span><input id="clear-confirm" autocomplete="off" spellcheck="false"></label>
       <button type="button" id="clear" class="danger" disabled>すべて消す</button>
@@ -238,8 +243,8 @@ td.num { text-align:right; font-variant-numeric:tabular-nums; }
       del.type = "button"; del.className = "secondary"; del.textContent = "消す";
       del.addEventListener("click", function () { removeRun(run); });
       var td = document.createElement("td"); td.append(del);
-      tr.append(cell(String(run.rank), "num"), cell(run.name), cell(String(run.phase), "num"),
-        cell(run.temperature.toLocaleString("ja-JP"), "num"), cell(fmtTime(run.time_ms), "num"),
+      tr.append(cell(String(run.rank), "num"), cell(run.mode), cell(run.name), cell(String(run.phase), "num"),
+        cell(run.temperature.toLocaleString("ja-JP"), "num"), cell(fmtTime(run.time_ms) + (run.mode === "time_attack" ? "." + String(run.time_ms % 1000).padStart(3, "0") : ""), "num"),
         cell(run.cause), cell(run.version), cell(new Date(run.created_at).toLocaleString("ja-JP")), td);
       tbody.append(tr);
     });
@@ -247,7 +252,7 @@ td.num { text-align:right; font-variant-numeric:tabular-nums; }
   }
 
   async function removeRun(run) {
-    if (!confirm("「" + run.name + "」(" + run.rank + " 位)の記録を消します。元に戻せません。よいですか?")) return;
+    if (!confirm("「" + run.name + "」(" + run.mode + "・" + run.rank + " 位)の記録を消します。元に戻せません。よいですか?")) return;
     var r = await api("DELETE", "/runs/" + run.id);
     if (!r.ok) { setStatus($("list-status"), "消せませんでした。" + errorText(r), "err"); return; }
     await load();

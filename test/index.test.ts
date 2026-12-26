@@ -147,6 +147,113 @@ describe("登録と読み取り", () => {
   });
 });
 
+describe("seed の保存", () => {
+  const seedOf = (name: string) =>
+    (env as any).DB.prepare("SELECT seed FROM runs WHERE name = ?").bind(name).first() as Promise<{ seed: number | null }>;
+
+  it("seed を送ると列に残し、GET には出さない", async () => {
+    expect((await post(run({ name: "シード", seed: 123456789 }))).status).toBe(201);
+    expect((await seedOf("シード")).seed).toBe(123456789);
+    const body = (await (await call("/runs?season=1&env=main")).json()) as { runs: Record<string, unknown>[] };
+    expect(body.runs[0]).not.toHaveProperty("seed");
+  });
+
+  it("seed を送らなければ null", async () => {
+    expect((await post(run({ name: "なし" }))).status).toBe(201);
+    expect((await seedOf("なし")).seed).toBeNull();
+  });
+
+  it("自己ベストで置き換わったときは seed も新しい方になる", async () => {
+    await post(run({ name: "更新", phase: 3, seed: 1 }));
+    expect((await post(run({ name: "更新", phase: 4, seed: 2 }))).status).toBe(201);
+    expect((await seedOf("更新")).seed).toBe(2);
+  });
+});
+
+describe("モード", () => {
+  const attack = (over: Record<string, unknown> = {}) => run({ mode: "time_attack", phase: 10, ...over });
+  const board = async (query = "") =>
+    (await (await call(`/runs?env=main${query}`)).json()) as { mode: string; runs: { name: string; rank: number; time_ms: number }[] };
+
+  it("省略は endless。同じ名前でもモードが違えば登録できる", async () => {
+    expect((await post(run({ time_ms: 0 }))).status).toBe(201);
+    expect((await post(attack())).status).toBe(201);
+    const endless = await board();
+    expect(endless.mode).toBe("endless");
+    expect(endless.runs.map((r) => r.time_ms)).toEqual([0]);
+    expect(await board("&mode=endless")).toEqual(endless);
+    const timed = await board("&mode=time_attack");
+    expect(timed.mode).toBe("time_attack");
+    expect(timed.runs.map((r) => r.time_ms)).toEqual([90_000]);
+  });
+
+  it("タイムアタックは時間の短い順で、同点なら先に登録した方が上", async () => {
+    await post(attack({ name: "A", time_ms: 3000, phase: 20 }));
+    await post(attack({ name: "B", time_ms: 1000, temperature: 0 }));
+    const res = await post(attack({ name: "C", time_ms: 1000, temperature: 9999 }));
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ rank: 2 });
+    expect((await board("&mode=time_attack")).runs.map((r) => [r.rank, r.name])).toEqual([[1, "B"], [2, "C"], [3, "A"]]);
+  });
+
+  it("時間が短いときだけ自己ベストを更新し、seed なども入れ替える", async () => {
+    await post(attack({ time_ms: 2000, seed: 1 }));
+    for (const time_ms of [2000, 3000]) {
+      const res = await post(attack({ time_ms, phase: 20, temperature: 9999, seed: 3 }));
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "not_personal_best" });
+    }
+    const res = await post(attack({ time_ms: 1000, seed: 2, version: "new", cause: "clear" }));
+    expect(res.status).toBe(201);
+    const rows = await (env as unknown as Env).DB.prepare("SELECT time_ms, seed, version, cause FROM runs WHERE mode = 'time_attack'").all();
+    expect(rows.results).toEqual([{ time_ms: 1000, seed: 2, version: "new", cause: "clear" }]);
+    expect((await board("&mode=time_attack")).runs[0]).not.toHaveProperty("seed");
+  });
+
+  it("10 位判定と押し出しはモードごとに行う", async () => {
+    for (let i = 0; i < 10; i++) {
+      expect((await post(run({ name: `p${i}`, phase: 5, temperature: i }))).status).toBe(201);
+      expect((await post(attack({ name: `p${i}`, time_ms: 1000 + i }))).status).toBe(201);
+    }
+    for (const time_ms of [1009, 1010]) {
+      const res = await post(attack({ name: "low", time_ms }));
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "not_top10" });
+    }
+    const best = await post(attack({ name: "p9", time_ms: 1008 }));
+    expect(best.status).toBe(201);
+    const top = await post(attack({ name: "fast", time_ms: 1 }));
+    expect(top.status).toBe(201);
+    expect(await top.json()).toMatchObject({ rank: 1 });
+    const timed = await board("&mode=time_attack");
+    expect(timed.runs).toHaveLength(10);
+    expect(timed.runs.map((r) => r.name)).not.toContain("p9");
+    expect((await post(run({ name: "high", phase: 6 }))).status).toBe(201);
+    expect((await board()).runs.map((r) => r.name)).not.toContain("p0");
+    expect((await board("&mode=time_attack")).runs).toEqual(timed.runs);
+    const rows = await (env as unknown as Env).DB.prepare("SELECT mode, COUNT(*) AS n FROM runs GROUP BY mode ORDER BY mode").all();
+    expect(rows.results).toEqual([{ mode: "endless", n: 10 }, { mode: "time_attack", n: 10 }]);
+  });
+
+  it("不正な mode とタイムアタックの時間 0・フェーズ 10 未満は 400", async () => {
+    for (const mode of ["", "other", null, 1]) {
+      const res = await post(run({ mode }));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid", fields: ["mode"] });
+    }
+    for (const query of ["mode=other", "mode="]) {
+      const res = await call(`/runs?${query}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid", fields: ["mode"] });
+    }
+    for (const [over, field] of [[{ time_ms: 0 }, "time_ms"], [{ phase: 9 }, "phase"]] as const) {
+      const res = await post(attack(over));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid", fields: [field] });
+    }
+  });
+});
+
 describe("値の確かめ", () => {
   it.each([
     ["phase が負", { phase: -1 }],
@@ -158,6 +265,9 @@ describe("値の確かめ", () => {
     ["env が不正", { env: "prod" }],
     ["cause に大文字", { cause: "Frozen" }],
     ["version に空白", { version: "abc 123" }],
+    ["seed が小数", { seed: 1.5 }],
+    ["seed が文字列", { seed: "123" }],
+    ["seed が安全な整数の範囲外", { seed: 2 ** 53 }],
     ["名前が空", { name: "   " }],
     ["名前が 17 文字", { name: "あ".repeat(17) }],
     ["名前に改行", { name: "a\nb" }],

@@ -1,7 +1,7 @@
 // FireStart のリーダーボード
 //   POST /runs  ランを 1 件登録する(REQUIRE_LOGIN が "true" なら、Google でログインして得た登録券が要る)
 //               10 位以内に入らない記録と、同じ名前でそれより良い記録があるものは 409
-//   GET  /runs  上位 10 件を返す(?season=1&env=main&limit=10)
+//   GET  /runs  上位 10 件を返す(?season=1&env=main&mode=endless&limit=10)
 //   /auth/*     Google でログイン(src/auth.ts)。REQUIRE_LOGIN が "true" のときだけ
 //   /admin      管理者画面と管理用 API(src/admin.ts)。ADMIN_TOKEN が置かれているときだけ
 // 許可した Origin からのブラウザのリクエストだけを受ける。仕様は README.md の「ステップ 1」「ステップ 2」。
@@ -25,6 +25,13 @@ export interface Env {
 
 const ENVS = ["main", "dev", "local"] as const;
 type RunEnv = (typeof ENVS)[number];
+const MODES = ["endless", "time_attack"] as const;
+type RunMode = (typeof MODES)[number];
+
+const RANK_ORDER: Record<RunMode, string> = {
+  endless: "phase DESC, temperature DESC, created_at ASC, id ASC",
+  time_attack: "time_ms ASC, created_at ASC, id ASC",
+};
 
 export const LIMITS = {
   nameMaxChars: 16,
@@ -130,12 +137,15 @@ function corsHeaders(origin: string): Record<string, string> {
 export interface RunInput {
   season: number;
   env: RunEnv;
+  mode: RunMode;
   name: string;
   phase: number;
   temperature: number;
   time_ms: number;
   cause: string;
   version: string;
+  /** 盤面の seed。任意。送られなければ null */
+  seed: number | null;
 }
 
 async function postRun(request: Request, env: Env, origin: string): Promise<Response> {
@@ -169,27 +179,28 @@ async function postRun(request: Request, env: Env, origin: string): Promise<Resp
   if (isLocalhost(origin)) run.env = "local";
 
   // 10 位以内に入るか。同じ名前の記録は置き換わるので数えない。同点なら先に登録した方が上なので、同点も上に数える
+  const timeAttack = run.mode === "time_attack";
   const above = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM runs
-     WHERE season = ? AND env = ? AND name <> ?
-       AND (phase > ? OR (phase = ? AND temperature >= ?))`,
+     WHERE season = ? AND env = ? AND mode = ? AND name <> ?
+       AND (${timeAttack ? "time_ms <= ?" : "phase > ? OR (phase = ? AND temperature >= ?)"})`,
   )
-    .bind(run.season, run.env, run.name, run.phase, run.phase, run.temperature)
+    .bind(run.season, run.env, run.mode, run.name, ...(timeAttack ? [run.time_ms] : [run.phase, run.phase, run.temperature]))
     .first<{ n: number }>();
   if (above!.n >= LIMITS.boardSize) return json({ error: "not_top10" }, 409);
 
-  // 同じ名前の記録があれば、今回の方が良いときだけ置き換える(到達フェーズ → 温度)
+  // 同じ名前の記録があれば、今回の方が良いときだけ置き換える
   const createdAt = Date.now();
   const row = await env.DB.prepare(
-    `INSERT INTO runs (season, env, name, phase, temperature, time_ms, cause, version, created_at, user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (season, env, name) DO UPDATE SET
+    `INSERT INTO runs (season, env, mode, name, phase, temperature, time_ms, cause, version, seed, created_at, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (season, env, mode, name) DO UPDATE SET
        phase = excluded.phase, temperature = excluded.temperature, time_ms = excluded.time_ms,
-       cause = excluded.cause, version = excluded.version, created_at = excluded.created_at, user_id = excluded.user_id
-     WHERE excluded.phase > runs.phase OR (excluded.phase = runs.phase AND excluded.temperature > runs.temperature)
+       cause = excluded.cause, version = excluded.version, seed = excluded.seed, created_at = excluded.created_at, user_id = excluded.user_id
+     WHERE ${timeAttack ? "excluded.time_ms < runs.time_ms" : "excluded.phase > runs.phase OR (excluded.phase = runs.phase AND excluded.temperature > runs.temperature)"}
      RETURNING id`,
   )
-    .bind(run.season, run.env, run.name, run.phase, run.temperature, run.time_ms, run.cause, run.version, createdAt, userId)
+    .bind(run.season, run.env, run.mode, run.name, run.phase, run.temperature, run.time_ms, run.cause, run.version, run.seed, createdAt, userId)
     .first<{ id: number }>();
   if (!row) return json({ error: "not_personal_best" }, 409);
   const id = row.id;
@@ -197,25 +208,25 @@ async function postRun(request: Request, env: Env, origin: string): Promise<Resp
   // 10 位より下に押し出された記録を消す
   await env.DB.prepare(
     `DELETE FROM runs WHERE id IN (
-       SELECT id FROM runs WHERE season = ? AND env = ?
-       ORDER BY phase DESC, temperature DESC, created_at ASC, id ASC
+       SELECT id FROM runs WHERE season = ? AND env = ? AND mode = ?
+       ORDER BY ${RANK_ORDER[run.mode]}
        LIMIT -1 OFFSET ?)`,
   )
-    .bind(run.season, run.env, LIMITS.boardSize)
+    .bind(run.season, run.env, run.mode, LIMITS.boardSize)
     .run();
 
-  // 登録したランの順位(自分より上にある件数 + 1)
+  // 登録したランの順位
   const rank = await env.DB.prepare(
-    `SELECT COUNT(*) + 1 AS rank FROM runs
-     WHERE season = ? AND env = ?
-       AND (phase > ?
-         OR (phase = ? AND temperature > ?)
-         OR (phase = ? AND temperature = ? AND (created_at < ? OR (created_at = ? AND id < ?))))`,
+    `SELECT rank FROM (
+       SELECT id, ROW_NUMBER() OVER (ORDER BY ${RANK_ORDER[run.mode]}) AS rank FROM runs
+       WHERE season = ? AND env = ? AND mode = ?
+     ) WHERE id = ?`,
   )
-    .bind(run.season, run.env, run.phase, run.phase, run.temperature, run.phase, run.temperature, createdAt, createdAt, id)
+    .bind(run.season, run.env, run.mode, id)
     .first<{ rank: number }>();
 
-  return json({ id, rank: rank!.rank, env: run.env }, 201);
+  if (!rank) return json({ error: "not_top10" }, 409);
+  return json({ id, rank: rank.rank, env: run.env }, 201);
 }
 
 export function validateRun(body: unknown): { run: RunInput } | { errors: string[] } {
@@ -229,9 +240,11 @@ export function validateRun(body: unknown): { run: RunInput } | { errors: string
     return v as number;
   };
   const season = intIn("season", 1, LIMITS.seasonMax);
-  const phase = intIn("phase", 0, LIMITS.phaseMax);
+  const mode = b.mode === undefined ? "endless" : b.mode;
+  if (typeof mode !== "string" || !(MODES as readonly string[]).includes(mode)) errors.push("mode");
+  const phase = intIn("phase", mode === "time_attack" ? 10 : 0, LIMITS.phaseMax);
   const temperature = intIn("temperature", 0, LIMITS.temperatureMax);
-  const time_ms = intIn("time_ms", 0, LIMITS.timeMsMax);
+  const time_ms = intIn("time_ms", mode === "time_attack" ? 1 : 0, LIMITS.timeMsMax);
 
   const runEnv = b.env;
   if (typeof runEnv !== "string" || !(ENVS as readonly string[]).includes(runEnv)) errors.push("env");
@@ -242,6 +255,13 @@ export function validateRun(body: unknown): { run: RunInput } | { errors: string
   const version = b.version;
   if (typeof version !== "string" || !/^[0-9A-Za-z._-]{1,40}$/.test(version)) errors.push("version");
 
+  // seed は任意。あるときは安全な整数(JSON で丸めずに往復できる範囲)だけ受け付ける
+  let seed: number | null = null;
+  if (b.seed !== undefined && b.seed !== null) {
+    if (typeof b.seed !== "number" || !Number.isSafeInteger(b.seed)) errors.push("seed");
+    else seed = b.seed;
+  }
+
   const name = normalizeName(b.name);
   if (name === null) errors.push("name");
 
@@ -250,12 +270,14 @@ export function validateRun(body: unknown): { run: RunInput } | { errors: string
     run: {
       season,
       env: runEnv as RunEnv,
+      mode: mode as RunMode,
       name: name!,
       phase,
       temperature,
       time_ms,
       cause: cause as string,
       version: version as string,
+      seed,
     },
   };
 }
@@ -277,21 +299,23 @@ async function getRuns(url: URL, env: Env): Promise<Response> {
   const p = url.searchParams;
   const season = Number(p.get("season") ?? "1");
   const runEnv = p.get("env") ?? "main";
+  const mode = p.get("mode") ?? "endless";
   const limit = Number(p.get("limit") ?? String(LIMITS.listDefault));
   if (!Number.isInteger(season) || season < 1 || season > LIMITS.seasonMax) return json({ error: "invalid", fields: ["season"] }, 400);
   if (!(ENVS as readonly string[]).includes(runEnv)) return json({ error: "invalid", fields: ["env"] }, 400);
+  if (!(MODES as readonly string[]).includes(mode)) return json({ error: "invalid", fields: ["mode"] }, 400);
   if (!Number.isInteger(limit) || limit < 1 || limit > LIMITS.listMax) return json({ error: "invalid", fields: ["limit"] }, 400);
 
   const { results } = await env.DB.prepare(
     `SELECT id, name, phase, temperature, time_ms, cause, version, created_at FROM runs
-     WHERE season = ? AND env = ?
-     ORDER BY phase DESC, temperature DESC, created_at ASC, id ASC
+     WHERE season = ? AND env = ? AND mode = ?
+     ORDER BY ${RANK_ORDER[mode as RunMode]}
      LIMIT ?`,
   )
-    .bind(season, runEnv, limit)
+    .bind(season, runEnv, mode, limit)
     .all();
   const runs = results.map((r, i) => ({ rank: i + 1, ...r }));
-  return json({ season, env: runEnv, runs });
+  return json({ season, env: runEnv, mode, runs });
 }
 
 function json(data: unknown, status = 200): Response {

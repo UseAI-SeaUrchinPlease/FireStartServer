@@ -98,6 +98,16 @@ describe("管理用 API の操作", () => {
     expect((await admin(`/admin/api/runs/${id}`, { method: "DELETE", token: "wrong" })).status).toBe(401);
   });
 
+  it("両モードをそれぞれの順位つきで返す", async () => {
+    await seed([{ name: "A", phase: 1 }, { name: "B", phase: 3 }]);
+    await base.DB.exec("INSERT INTO runs (season, env, mode, name, phase, temperature, time_ms, cause, version, created_at) VALUES (1, 'main', 'time_attack', 'A', 10, 100, 2000, 'clear', 'abc', 1000), (1, 'main', 'time_attack', 'B', 10, 0, 1000, 'clear', 'abc', 1001)");
+    const res = await admin("/admin/api/runs?season=1&env=main");
+    const body = (await res.json()) as { runs: { mode: string; rank: number; name: string }[] };
+    expect(body.runs.map((r) => [r.mode, r.rank, r.name])).toEqual([
+      ["endless", 1, "B"], ["endless", 2, "A"], ["time_attack", 1, "B"], ["time_attack", 2, "A"],
+    ]);
+  });
+
   it("まとめて消すのは、環境名が合っているときだけ。ほかのシーズン・環境は残る", async () => {
     await seed([{ name: "A", phase: 1 }, { name: "B", phase: 2 }, { name: "D", phase: 1, env: "dev" }, { name: "S", phase: 1, season: 2 }]);
     const clear = (body: unknown) => admin("/admin/api/clear", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
